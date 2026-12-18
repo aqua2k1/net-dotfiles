@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+  echo "Usage: $(basename "$0") <override.yaml> <proxy.yaml> [output.yaml]" >&2
+  exit 1
+fi
+
+OVERRIDE="$1"
+PROXY="$2"
+OUTPUT="${3:-config.yaml}"
+
+if ! command -v yq >/dev/null 2>&1; then
+  echo "Error: yq is required. Install it with: brew install yq" >&2
+  exit 1
+fi
+
+for f in "$OVERRIDE" "$PROXY"; do
+  if [[ ! -f "$f" ]]; then
+    echo "Error: file not found: $f" >&2
+    exit 1
+  fi
+done
+
+TMP_OUT="$(mktemp "${OUTPUT}.XXXXXX")"
+trap 'rm -f "$TMP_OUT"' EXIT
+
+# 合并规则：
+# 1. 以 proxy.yaml 为底（完整保留机场 dns、proxies、proxy-groups、rules）
+# 2. 用 override.yaml 覆盖除 rules 外的顶层字段
+# 3. 将 override.yaml 中的 rules 置顶追加到 proxy.yaml 的 rules 之前（自动去重）
+# 4. 将 url-test / fallback 策略组统一开启 lazy: true（防休眠暗唤醒测速）
+# 5. 确保 dns.enable 为 true（不改动机场的 nameserver 等任何内容）
+# 6. 如果环境中设置了 MIHOMO_SECRET，自动覆盖 secret
+yq eval-all '
+  select(fileIndex == 1) as $override
+  | select(fileIndex == 0)
+  | (.rules // []) as $base_rules
+  | . * ($override | del(.rules))
+  | .rules = ((($override.rules // []) + $base_rules) | unique)
+  | (.proxy-groups[]? | select(.type == "url-test" or .type == "fallback")).lazy = true
+  | .dns.enable = true
+' "$PROXY" "$OVERRIDE" > "$TMP_OUT"
+
+if [[ -n "${MIHOMO_SECRET:-}" ]]; then
+  yq -i '.secret = strenv(MIHOMO_SECRET)' "$TMP_OUT"
+fi
+
+# 若本机装了 mihomo，合并后自动校验语法，不通过则不覆盖目标文件
+if command -v mihomo >/dev/null 2>&1; then
+  mihomo -t -f "$TMP_OUT" >/dev/null
+fi
+
+mv "$TMP_OUT" "$OUTPUT"
+echo "Merged successfully -> $OUTPUT"

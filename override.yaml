@@ -1,0 +1,33 @@
+# 本地覆写配置（不包含 dns，合并时会完整保留机场原版 dns）
+mixed-port: 7890
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: warning
+find-process-mode: off
+
+# 面板 API + 内置 Zashboard（http://127.0.0.1:9090/ui）
+external-controller: 127.0.0.1:9090
+secret: "change-me"
+external-ui: ui
+external-ui-url: "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip"
+
+# 记住已选节点与 Fake-IP 映射
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+# TUN 透明代理
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+
+# 这里的 rules 会被置顶追加到机场原有 rules 之前（不会覆盖机场规则）
+rules:
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
