@@ -4,7 +4,9 @@ allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: warning
-find-process-mode: off
+find-process-mode: strict
+unified-delay: true
+tcp-concurrent: true
 
 # 面板 API + 内置 Zashboard（http://127.0.0.1:9090/ui）
 external-controller: 127.0.0.1:9090
@@ -28,6 +30,45 @@ tun:
     - any:53
     - tcp://any:53
 
+# 这里的 proxy-groups 会被合并到机场配置中：
+# - select 组置顶；url-test / fallback 组置底，并自动插入到机场各 select 组的选项里
+proxy-groups:
+  - name: SSH
+    type: select
+    include-all-proxies: true
+    proxies:
+      - 🇸🇬 新加坡专用
+      - 🇯🇵 日本专用
+      - Fallback
+      - Auto
+      - MESL
+      - DIRECT
+  - name: 🇯🇵 日本专用
+    type: url-test
+    include-all-proxies: true
+    filter: "日本"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 600
+    lazy: true
+  - name: 🇸🇬 新加坡专用
+    type: url-test
+    include-all-proxies: true
+    filter: "新加坡"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 600
+    lazy: true
+
 # 这里的 rules 会被置顶追加到机场原有 rules 之前（不会覆盖机场规则）
 rules:
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  # 内网 / Tailscale 网段优先直连，避免被下方 SSH 规则拦截
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  # 国内服务器 SSH 直连（包含非 22 端口，如 WSL:6000）
+  - AND,((PROCESS-NAME,ssh),(GEOIP,CN)),DIRECT
+  - AND,((DST-PORT,22),(GEOIP,CN)),DIRECT
+  # 其余境外 SSH 统一走独立 SSH 策略组
+  - PROCESS-NAME,ssh,SSH
+  - DST-PORT,22,SSH

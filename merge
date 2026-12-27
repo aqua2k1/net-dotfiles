@@ -1,55 +1,170 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Merge local mihomo override.yaml on top of a subscription proxy.yaml.
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: $(basename "$0") <override.yaml> <proxy.yaml> [output.yaml]" >&2
-  exit 1
-fi
+Dependencies: Python 3 stdlib + yq (for YAML <-> JSON conversion).
+"""
 
-OVERRIDE="$1"
-PROXY="$2"
-OUTPUT="${3:-config.yaml}"
+from __future__ import annotations
 
-if ! command -v yq >/dev/null 2>&1; then
-  echo "Error: yq is required. Install it with: brew install yq" >&2
-  exit 1
-fi
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
 
-for f in "$OVERRIDE" "$PROXY"; do
-  if [[ ! -f "$f" ]]; then
-    echo "Error: file not found: $f" >&2
-    exit 1
-  fi
-done
+HEAD_PROXIES = ("DIRECT", "MESL", "Fallback", "Auto")
 
-TMP_OUT="$(mktemp "${OUTPUT}.XXXXXX")"
-trap 'rm -f "$TMP_OUT"' EXIT
 
-# 合并规则：
-# 1. 以 proxy.yaml 为底（完整保留机场 dns、proxies、proxy-groups、rules）
-# 2. 用 override.yaml 覆盖除 rules 外的顶层字段
-# 3. 将 override.yaml 中的 rules 置顶追加到 proxy.yaml 的 rules 之前（自动去重）
-# 4. 将 url-test / fallback 策略组统一开启 lazy: true（防休眠暗唤醒测速）
-# 5. 确保 dns.enable 为 true（不改动机场的 nameserver 等任何内容）
-# 6. 如果环境中设置了 MIHOMO_SECRET，自动覆盖 secret
-yq eval-all '
-  select(fileIndex == 1) as $override
-  | select(fileIndex == 0)
-  | (.rules // []) as $base_rules
-  | . * ($override | del(.rules))
-  | .rules = ((($override.rules // []) + $base_rules) | unique)
-  | (.proxy-groups[]? | select(.type == "url-test" or .type == "fallback")).lazy = true
-  | .dns.enable = true
-' "$PROXY" "$OVERRIDE" > "$TMP_OUT"
+def die(msg: str) -> None:
+    print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(1)
 
-if [[ -n "${MIHOMO_SECRET:-}" ]]; then
-  yq -i '.secret = strenv(MIHOMO_SECRET)' "$TMP_OUT"
-fi
 
-# 若本机装了 mihomo，合并后自动校验语法，不通过则不覆盖目标文件
-if command -v mihomo >/dev/null 2>&1; then
-  mihomo -t -f "$TMP_OUT" >/dev/null
-fi
+def load_yaml(path: Path) -> dict[str, Any]:
+    res = subprocess.run(
+        ["yq", "-o=json", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        die(f"failed to parse {path}:\n{res.stderr.strip()}")
+    return json.loads(res.stdout) or {}
 
-mv "$TMP_OUT" "$OUTPUT"
-echo "Merged successfully -> $OUTPUT"
+
+def dump_yaml(data: dict[str, Any]) -> str:
+    res = subprocess.run(
+        ["yq", "-P", "-o=yaml", "-"],
+        input=json.dumps(data, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        die(f"failed to serialize YAML:\n{res.stderr.strip()}")
+    return res.stdout
+
+
+def dedupe(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def merge_proxy_groups(
+    base_groups: list[dict[str, Any]],
+    override_groups: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    override_names = {g["name"] for g in override_groups}
+    override_select = [g for g in override_groups if g.get("type") == "select"]
+    override_other = [g for g in override_groups if g.get("type") != "select"]
+    custom_auto_names = [g["name"] for g in override_other]
+
+    # 保留机场原有组（同名组以 override 为准），并把自定义自动测速组注入机场 select 组
+    kept_base = []
+    for g in base_groups:
+        if g.get("name") in override_names:
+            continue
+        group = dict(g)
+        if group.get("type") == "select" and custom_auto_names and "proxies" in group:
+            proxies = list(group["proxies"])
+            head = [p for p in proxies if p in HEAD_PROXIES]
+            group["proxies"] = dedupe(head + custom_auto_names + proxies)
+        kept_base.append(group)
+
+    merged = override_select + kept_base + override_other
+
+    # 所有 url-test / fallback 策略组统一开启 lazy: true（防休眠暗唤醒测速）
+    for group in merged:
+        if group.get("type") in ("url-test", "fallback"):
+            group["lazy"] = True
+
+    return merged
+
+
+def merge_configs(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    top_override = {
+        k: v for k, v in override.items() if k not in ("rules", "proxy-groups")
+    }
+    merged = deep_merge(base, top_override)
+
+    merged["proxy-groups"] = merge_proxy_groups(
+        base.get("proxy-groups") or [],
+        override.get("proxy-groups") or [],
+    )
+    merged["rules"] = dedupe(
+        (override.get("rules") or []) + (base.get("rules") or [])
+    )
+
+    dns = dict(merged.get("dns") or {})
+    dns["enable"] = True
+    merged["dns"] = dns
+
+    secret = os.environ.get("MIHOMO_SECRET")
+    if secret:
+        merged["secret"] = secret
+
+    return merged
+
+
+def validate_mihomo(path: Path) -> None:
+    if not shutil.which("mihomo"):
+        return
+    res = subprocess.run(
+        ["mihomo", "-t", "-f", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = (res.stdout + res.stderr).strip()
+        die(f"mihomo config validation failed:\n{detail}")
+
+
+def main() -> None:
+    if not (2 <= len(sys.argv) - 1 <= 3):
+        prog = Path(sys.argv[0]).name
+        print(f"Usage: {prog} <override.yaml> <proxy.yaml> [output.yaml]", file=sys.stderr)
+        sys.exit(1)
+
+    if not shutil.which("yq"):
+        die("yq is required. Install it with: brew install yq")
+
+    override_path = Path(sys.argv[1])
+    proxy_path = Path(sys.argv[2])
+    output_path = Path(sys.argv[3]) if len(sys.argv) == 4 else Path("config.yaml")
+
+    for p in (override_path, proxy_path):
+        if not p.is_file():
+            die(f"file not found: {p}")
+
+    merged = merge_configs(load_yaml(proxy_path), load_yaml(override_path))
+    yaml_text = dump_yaml(merged)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f"{output_path.name}.", dir=str(output_path.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(yaml_text)
+        validate_mihomo(tmp_path)
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
+
+    print(f"Merged successfully -> {output_path}")
+
+
+if __name__ == "__main__":
+    main()
