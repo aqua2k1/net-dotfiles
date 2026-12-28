@@ -77,3 +77,7 @@ rules:
   - DST-PORT,22,SSH
   # Cloudflare Workers 默认域名走自动测速
   - DOMAIN-SUFFIX,workers.dev,Auto
+  # GitHub 走自动测速（SSH 方式仍由上方 SSH 规则接管）
+  - DOMAIN-SUFFIX,github.com,Auto
+  - DOMAIN-SUFFIX,githubusercontent.com,Auto
+  - DOMAIN-SUFFIX,githubassets.com,Auto
