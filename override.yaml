@@ -23,6 +23,7 @@ profile:
 tun:
   enable: true
   stack: mixed
+  mtu: 1500
   auto-route: true
   auto-detect-interface: true
   strict-route: true
