@@ -26,6 +26,8 @@ tun:
   auto-route: true
   auto-detect-interface: true
   strict-route: true
+  route-exclude-address:
+    - 10.144.144.0/24
   dns-hijack:
     - any:53
     - tcp://any:53
@@ -60,6 +62,7 @@ proxy-groups:
 
 # 这里的 rules 会被置顶追加到机场原有 rules 之前（不会覆盖机场规则）
 rules:
+  - PROCESS-NAME,easytier-core,DIRECT
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
   # 内网 / Tailscale 网段优先直连，避免被下方 SSH 规则拦截
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
@@ -72,3 +75,5 @@ rules:
   # 其余境外 SSH 统一走独立 SSH 策略组
   - PROCESS-NAME,ssh,SSH
   - DST-PORT,22,SSH
+  # Cloudflare Workers 默认域名走自动测速
+  - DOMAIN-SUFFIX,workers.dev,Auto
